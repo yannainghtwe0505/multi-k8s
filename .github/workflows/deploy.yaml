@@ -1,0 +1,70 @@
+name: Deploy MultiK8s
+on:
+  push:
+    branches:
+      - master
+
+env:
+  SHA: $(git rev-parse HEAD)
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write   # REQUIRED for OIDC
+
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Test
+        run: |-
+          docker login -u ${{ secrets.DOCKER_USERNAME }} -p ${{ secrets.DOCKER_PASSWORD }}
+          docker build -t yannainghtwe/react-test -f ./client/Dockerfile.dev ./client
+          docker run -e CI=true yannainghtwe/react-test npm test
+
+      # 🔐 OIDC Auth (replaces GKE_SA_KEY)
+      - id: auth
+        name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/multi-k8s-487411/global/workloadIdentityPools/github-pool/providers/github
+          service_account: github-deployer@multi-k8s-487411.iam.gserviceaccount.com
+
+      - name: Set Project
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: multi-k8s-487411
+
+      - name: Auth Docker
+        run: gcloud --quiet auth configure-docker
+
+      - name: Get Credentials
+        uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: multi-k8s
+          location: us-central1-c
+
+      - name: Build
+        run: |-
+          docker build -t yannainghtwe/multi-client-k8s-gh:latest -t yannainghtwe/multi-client-k8s-gh:${{ env.SHA }} -f ./client/Dockerfile ./client
+          docker build -t yannainghtwe/multi-server-k8s-gh:latest -t yannainghtwe/multi-server-k8s-gh:${{ env.SHA }} -f ./server/Dockerfile ./server
+          docker build -t yannainghtwe/multi-worker-k8s-gh:latest -t yannainghtwe/multi-worker-k8s-gh:${{ env.SHA }} -f ./worker/Dockerfile ./worker
+
+      - name: Push
+        run: |-
+          docker push yannainghtwe/multi-client-k8s-gh:latest
+          docker push yannainghtwe/multi-server-k8s-gh:latest
+          docker push yannainghtwe/multi-worker-k8s-gh:latest
+
+          docker push yannainghtwe/multi-client-k8s-gh:${{ env.SHA }}
+          docker push yannainghtwe/multi-server-k8s-gh:${{ env.SHA }}
+          docker push yannainghtwe/multi-worker-k8s-gh:${{ env.SHA }}
+
+      - name: Apply
+        run: |-
+          kubectl apply -f k8s
+          kubectl set image deployments/server-deployment server=yannainghtwe/multi-server-k8s-gh:${{ env.SHA }}
+          kubectl set image deployments/client-deployment client=yannainghtwe/multi-client-k8s-gh:${{ env.SHA }}
+          kubectl set image deployments/worker-deployment worker=yannainghtwe/multi-worker-k8s-gh:${{ env.SHA }}
